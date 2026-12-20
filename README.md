@@ -83,3 +83,15 @@ Environment overrides honoured everywhere: `DATAPOND_MEMORY_LIMIT`, `DATAPOND_TH
 3. Replace `publish_to_hf.py` with a `card.yaml`.
 4. Rebuild from identical cached inputs and diff `DICTIONARY.md` with the Example column blanked
    (`tools/diff_dictionary.py`); only the `_columns` column order and example values may differ.
+
+## Source freshness reports
+
+`python -m datapond_build.freshness --spec sources.json [--out report.json] [--md]`
+checks every source in a dataset's `sources.json` manifest with bounded
+requests only (HEAD for files, one GitHub compare call for repos, a ranged GET
+for pages) and classifies each as unchanged / changed-payload / new-edition /
+tooling-only / page-changed / hold / inaccessible / unknown. Page checks are
+reported separately and never count as data changes; `hold` sources are never
+contacted. Exit code 3 means something needs attention. The module docstring
+documents the manifest format. Running it on a schedule is a separate,
+deliberate decision — nothing here creates one.
