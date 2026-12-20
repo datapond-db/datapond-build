@@ -15,7 +15,7 @@ package holds one version of each.
 ## Install into a build repo
 
 ```bash
-uv add "datapond-build @ git+https://github.com/datapond-db/datapond-build@v0.1.4"
+uv add "datapond-build @ git+https://github.com/datapond-db/datapond-build@v0.1.5"
 ```
 
 ## Use
@@ -37,8 +37,31 @@ ck.report(); ck.exit_if_failed()
 Publish with a `card.yaml` next to the build script:
 
 ```bash
-python -m datapond_build.publish --db mydb.duckdb --token "$HF_TOKEN" --verify
+python -m datapond_build.publish --db mydb.duckdb --dictionary DICTIONARY.md \
+    --source-manifest sources.json --data-date-range "2000..2026" --token "$HF_TOKEN"
 ```
+
+## Exact-identity publication (0.1.5)
+
+Publishing is release-based, not size-based. `publish_release` uploads the
+database, the dictionary and a `release-manifest.json` (local SHA-256 + bytes of
+every file, source identities, build provenance, schema counts, coverage,
+rights) in **one HF commit**, then a second commit adds the README whose URLs
+are pinned to the first commit's immutable revision (`/resolve/<oid>/...`,
+never `/resolve/main/`). Two commits only because the card must embed the data
+revision, which exists after commit 1; `parent_commit` chains them so nothing
+interleaves.
+
+Every published file is then verified at the final revision from the Hub's own
+object metadata: LFS files by their LFS `sha256` + size against the locally
+computed SHA-256, non-LFS files by their git blob OID recomputed from the exact
+local bytes. A missing file or any mismatch raises
+`PublicationVerificationError`, so a partial or divergent upload can never be
+promoted. The verified local manifest copy additionally records the release
+revision, verification methods and pinned URLs for the registry
+(`attach_url`/`download_url`/`dictionary_url`). The old size + `_metadata`-count
+check (`verify_remote`) remains only for legacy callers and must not gate
+promotion: different content can share a byte size and aggregate counts.
 
 ## The dictionary convention
 
