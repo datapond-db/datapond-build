@@ -3,11 +3,11 @@
 - session:  a DuckDB connection tuned for a small build machine
 - fetch:    streaming downloads and zip extraction with retries
 - metadata: per-table ``_metadata``, the ``_columns`` dictionary, DICTIONARY.md
-- publish:  dataset card rendering, HuggingFace upload, remote verification
+- publish:  dataset card rendering, coherent HF release commits, exact-identity verification
 - checks:   collect PASS/FAIL checks and turn them into an exit code
 """
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 from datapond_build.checks import Checker
 from datapond_build.metadata import build_columns_table, ensure_metadata, export_dictionary, user_tables
