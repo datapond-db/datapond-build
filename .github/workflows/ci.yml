@@ -16,4 +16,4 @@ jobs:
       - name: Run unit tests (deterministic, no network)
         env:
           HF_HUB_OFFLINE: "1"
-        run: uv run python -m pytest -q
+        run: uv run --extra dev python -m pytest -q
