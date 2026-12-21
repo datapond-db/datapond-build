@@ -89,6 +89,11 @@ class CardSpec:
     # name and link (e.g. public-domain -> the source agency's terms page)
     license_name: str | None = None
     license_link: str | None = None
+    # HF's dataset viewer cannot read a DuckDB file and renders a misleading
+    # one-row JSON preview instead, so the card disables it by default. The
+    # setting lives in the generated front matter, not in a one-time sweep, so
+    # republishing can never resurrect the viewer.
+    viewer: bool = False
 
 
 def _license_extra(spec: CardSpec) -> str:
@@ -155,10 +160,14 @@ def render_card(spec: CardSpec, db_path: Path | str, *, changelog_path: Path | s
     con = duckdb.connect(str(db_path), read_only=True)
     have = table_columns(con, "_metadata")
     cols = [c for c in spec.table_columns if c in have]
+    # Substantive tables only: _metadata/_columns-style technical relations
+    # (any _-prefixed _metadata row) stay out of the card table and totals.
+    substantive = r"table_name NOT LIKE '\_%' ESCAPE '\'"
     rows = con.execute(
-        f"SELECT table_name, {', '.join(cols)} FROM _metadata ORDER BY row_count DESC NULLS LAST"
+        f"SELECT table_name, {', '.join(cols)} FROM _metadata WHERE {substantive} "
+        "ORDER BY row_count DESC NULLS LAST"
     ).fetchall()
-    total = con.execute("SELECT SUM(row_count) FROM _metadata").fetchone()[0] or 0
+    total = con.execute(f"SELECT SUM(row_count) FROM _metadata WHERE {substantive}").fetchone()[0] or 0
     con.close()
 
     header = "| Table | " + " | ".join(c.replace("_", " ").title() for c in cols) + " |"
@@ -184,6 +193,7 @@ tags:
 pretty_name: {spec.pretty_name}
 size_categories:
   - {spec.size_category}
+{"" if spec.viewer else "viewer: false"}
 ---
 
 # {spec.title or spec.pretty_name}
@@ -224,9 +234,17 @@ Or with the datapond clients: Python `pip install datapond`, R `install.packages
 # ---------------------------------------------------------------------------
 # release manifest
 
+# The construction-provenance fields a release manifest carries. Genuinely
+# unknown historical fields stay None; publication never invents them.
+BUILD_PROVENANCE_FIELDS = ("git_commit", "command", "environment", "built_at")
 
-def _detect_build_provenance(command: str | None = None) -> dict:
-    """Best-effort build provenance: git commit of the cwd, command line, environment."""
+
+def _utc_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _runtime_context(command: str | None = None) -> dict:
+    """Git commit of the cwd, command line and environment of THIS process."""
     git_commit = None
     try:
         out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
@@ -239,8 +257,22 @@ def _detect_build_provenance(command: str | None = None) -> dict:
         "command": command or " ".join(sys.argv),
         "environment": (f"python {platform.python_version()}, duckdb {duckdb.__version__}, "
                         f"{platform.system()} {platform.machine()}"),
-        "built_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+
+
+def detect_build_provenance(command: str | None = None) -> dict:
+    """Construction provenance of a build running in THIS process.
+
+    Call this at *build* time and pass the result to
+    :func:`build_release_manifest` / :func:`publish_release` as ``build=``
+    (or persist it as a construction receipt next to the database).
+    Publication never detects these fields itself: publishing an existing
+    database is not construction, so without an explicit receipt the
+    manifest's ``build`` fields stay ``None``. ``built_at`` is a UTC instant
+    (``YYYY-MM-DDTHH:MM:SSZ``); derive calendar dates from it in UTC, or
+    record an explicitly labeled local date separately — never backdate.
+    """
+    return {**_runtime_context(command), "built_at": _utc_now()}
 
 
 def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: str | None = None,
@@ -250,12 +282,29 @@ def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: s
 
     ``sources`` is a caller-provided dict of source identities (URLs, hashes,
     edition labels). ``coverage`` typically holds ``data_date_range``.
-    ``build`` overrides/extends the auto-detected provenance.
+
+    ``build`` is the construction receipt: the provenance of the build that
+    actually produced ``db_path`` (see :func:`detect_build_provenance`).
+    Construction and publication are kept separate: the manifest's ``build``
+    block holds only what the receipt states — fields the receipt omits stay
+    ``None`` (never "now") — while the ``publication`` block records this
+    publishing process (command, git commit, environment, ``published_at``).
+
+    ``schema`` counts substantive tables only: ``_metadata``/``_columns``-style
+    technical relations (any ``_``-prefixed ``_metadata`` row) are excluded
+    from ``tables``, ``total_rows`` and ``table_rows`` and listed under
+    ``technical_tables_excluded`` when present.
     """
     db_path = Path(db_path)
     con = duckdb.connect(str(db_path), read_only=True)
-    n_tables, total_rows = con.execute("SELECT COUNT(*), SUM(row_count) FROM _metadata").fetchone()
-    table_rows = dict(con.execute("SELECT table_name, row_count FROM _metadata ORDER BY table_name").fetchall())
+    substantive = r"table_name NOT LIKE '\_%' ESCAPE '\'"
+    n_tables, total_rows = con.execute(
+        f"SELECT COUNT(*), SUM(row_count) FROM _metadata WHERE {substantive}").fetchone()
+    table_rows = dict(con.execute(
+        f"SELECT table_name, row_count FROM _metadata WHERE {substantive} ORDER BY table_name").fetchall())
+    technical = [r[0] for r in con.execute(
+        r"SELECT table_name FROM _metadata WHERE table_name LIKE '\_%' ESCAPE '\' "
+        "ORDER BY table_name").fetchall()]
     con.close()
 
     files = [{"name": spec.file, "role": "database",
@@ -267,9 +316,14 @@ def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: s
         files.append({"name": dictionary_file, "role": "dictionary",
                       "sha256": sha256_file(dictionary_path), "bytes": dictionary_path.stat().st_size})
 
-    provenance = _detect_build_provenance()
+    # Construction provenance comes ONLY from the provided receipt; a bare
+    # publication of an existing database must not manufacture build fields.
+    construction = {k: None for k in BUILD_PROVENANCE_FIELDS}
     if build:
-        provenance.update(build)
+        construction.update(build)
+    schema = {"tables": n_tables, "total_rows": total_rows, "table_rows": table_rows}
+    if technical:
+        schema["technical_tables_excluded"] = technical
     return {
         "manifest_version": MANIFEST_VERSION,
         "dataset_id": dataset_id or spec.repo.split("/")[-1],
@@ -278,8 +332,9 @@ def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: s
         "dictionary_file": dictionary_file,
         "files": files,
         "sources": sources or {},
-        "build": provenance,
-        "schema": {"tables": n_tables, "total_rows": total_rows, "table_rows": table_rows},
+        "build": construction,
+        "publication": {**_runtime_context(), "published_at": _utc_now()},
+        "schema": schema,
         "coverage": coverage or {},
         "rights": {"license": spec.license, "license_name": spec.license_name,
                    "license_link": spec.license_link},
@@ -559,6 +614,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dataset-id", help="registry dataset id (default: the HF repo name)")
     ap.add_argument("--source-manifest", type=Path,
                     help="JSON/YAML mapping of source identities (urls, hashes, edition)")
+    ap.add_argument("--build-receipt", type=Path,
+                    help="JSON construction receipt (git_commit/command/environment/built_at of the "
+                         "build that produced the database; see detect_build_provenance). Without "
+                         "one, the manifest's build fields stay null: publishing an existing "
+                         "database never manufactures construction provenance.")
     ap.add_argument("--data-date-range", help="coverage, e.g. 1990-01..2026-09")
     ap.add_argument("--manifest-out", type=Path,
                     help="where to write the verified local manifest copy")
@@ -581,10 +641,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         sources = _load_sources(a.source_manifest)
+        build = None
+        if a.build_receipt:
+            build = json.loads(Path(a.build_receipt).read_text(encoding="utf-8"))
+            if not isinstance(build, dict):
+                raise ValueError(f"{a.build_receipt}: the build receipt must be a JSON object")
         coverage = {"data_date_range": a.data_date_range} if a.data_date_range else None
         publish_release(a.db, spec, token=a.token, dictionary_path=a.dictionary,
                         dataset_id=a.dataset_id, sources=sources, coverage=coverage,
-                        changelog_path=a.changelog, manifest_out=a.manifest_out)
+                        build=build, changelog_path=a.changelog, manifest_out=a.manifest_out)
     except PublicationVerificationError as e:
         print(f"VERIFICATION FAILED: {e}")
         return 2

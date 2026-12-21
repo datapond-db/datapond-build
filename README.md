@@ -15,7 +15,7 @@ package holds one version of each.
 ## Install into a build repo
 
 ```bash
-uv add "datapond-build @ git+https://github.com/datapond-db/datapond-build@v0.1.5"
+uv add "datapond-build @ git+https://github.com/datapond-db/datapond-build@v0.1.6"
 ```
 
 ## Use
@@ -62,6 +62,17 @@ revision, verification methods and pinned URLs for the registry
 (`attach_url`/`download_url`/`dictionary_url`). The old size + `_metadata`-count
 check (`verify_remote`) remains only for legacy callers and must not gate
 promotion: different content can share a byte size and aggregate counts.
+
+Since 0.1.6 the manifest separates **construction from publication**: the
+`build` block holds only the construction receipt you pass (`build=` /
+`--build-receipt`; produce one at build time with `detect_build_provenance()`),
+with omitted fields `null` — publishing an existing database never invents a
+`built_at` — while a `publication` block records the publishing command,
+commit, environment and `published_at` (all instants are UTC). `schema` counts
+substantive tables only (technical `_metadata`/`_columns` rows are excluded and
+listed), and generated cards set `viewer: false` by default so HF's dataset
+viewer cannot show a misleading one-row preview of a DuckDB file (`viewer:
+true` in `card.yaml` opts back in). See `CHANGELOG.md`.
 
 ## The dictionary convention
 

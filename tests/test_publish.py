@@ -259,7 +259,11 @@ def test_successful_release_returns_pinned_urls_and_manifest(tmp_path, fake_api)
     assert manifest["coverage"] == {"data_date_range": "2020..2026"}
     assert manifest["sources"]["source_url"] == "https://example.gov/x.zip"
     assert manifest["rights"]["license"] == "other"
-    assert manifest["build"]["environment"] and manifest["build"]["built_at"]
+    # no construction receipt was passed: build fields stay null, while the
+    # publication block records this (publishing) process
+    assert manifest["build"] == {"git_commit": None, "command": None,
+                                 "environment": None, "built_at": None}
+    assert manifest["publication"]["environment"] and manifest["publication"]["published_at"]
     assert manifest["verified"]["revision"] == oid2
     assert manifest["verified"]["data_revision"] == oid1
     assert set(manifest["verified"]["methods"]) == {"x.duckdb", "DICTIONARY.md",
@@ -307,3 +311,125 @@ def test_git_blob_sha1_matches_git():
     # sha1 of the empty blob is a well-known git constant
     import hashlib as h
     assert h.sha1(b"blob 0\0").hexdigest() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+# ---------------------------------------------------------------------------
+# construction vs publication provenance (0.1.6)
+
+
+def test_publish_without_build_never_manufactures_construction_time(tmp_path):
+    """Publishing an existing database is not construction: with no receipt,
+    every build field is null — never "now" — and the remote manifest agrees."""
+    db = make_db(tmp_path / "x.duckdb", 1)
+    m = build_release_manifest(db, CardSpec(**SPEC))
+    assert m["build"] == {"git_commit": None, "command": None,
+                          "environment": None, "built_at": None}
+    assert m["publication"]["published_at"]  # publication time is its own field
+
+
+def test_build_receipt_is_recorded_verbatim_not_replaced_by_now(tmp_path):
+    db = make_db(tmp_path / "x.duckdb", 1)
+    receipt = {"git_commit": "f" * 40, "command": "python build.py --full",
+               "environment": "python 3.12, duckdb 1.0, Linux x86_64",
+               "built_at": "2026-11-30T12:34:56Z"}
+    m = build_release_manifest(db, CardSpec(**SPEC), build=receipt)
+    assert m["build"] == receipt
+    assert m["publication"]["published_at"] != "2026-11-30T12:34:56Z"
+
+
+def test_partial_build_receipt_leaves_unknown_history_null(tmp_path):
+    """A genuinely unknown historical field stays unknown, not backfilled."""
+    db = make_db(tmp_path / "x.duckdb", 1)
+    m = build_release_manifest(db, CardSpec(**SPEC), build={"built_at": "2001-01-01T00:00:00Z"})
+    assert m["build"]["built_at"] == "2001-01-01T00:00:00Z"
+    assert m["build"]["git_commit"] is None
+    assert m["build"]["command"] is None
+    assert m["build"]["environment"] is None
+
+
+def test_detect_build_provenance_supplies_a_receipt_at_build_time():
+    from datapond_build.publish import detect_build_provenance
+    p = detect_build_provenance(command="python build.py")
+    assert p["command"] == "python build.py"
+    assert p["environment"].startswith("python ")
+    assert p["built_at"].endswith("Z")  # UTC instant
+    assert set(p) == {"git_commit", "command", "environment", "built_at"}
+
+
+def test_release_with_receipt_keeps_it_through_publication(tmp_path, fake_api):
+    db = make_db(tmp_path / "x.duckdb", 1)
+    receipt = {"git_commit": "f" * 40, "command": "python build.py",
+               "environment": "env", "built_at": "2026-11-30T12:34:56Z"}
+    result = release(db, tmp_path, build=receipt)
+    assert result.manifest["build"] == receipt
+    remote = json.loads(fake_api.commits[0][1]["release-manifest.json"].decode())
+    assert remote["build"] == receipt
+    assert remote["publication"]["published_at"]
+
+
+# ---------------------------------------------------------------------------
+# viewer: false durability (DuckDB files have no usable HF viewer preview)
+
+
+def _front_matter(card: str) -> dict:
+    import yaml
+    assert card.startswith("---\n")
+    return yaml.safe_load(card.split("---\n")[1])
+
+
+def test_card_front_matter_disables_viewer_by_default(tmp_path):
+    db = make_db(tmp_path / "x.duckdb", 1)
+    card = render_card(CardSpec(**SPEC), db, revision="abc123")
+    fm = _front_matter(card)
+    assert fm["viewer"] is False
+    # the setting is added, not swapped in for existing keys
+    assert fm["pretty_name"] == "X DB"
+    assert fm["license"] == "other"
+    assert fm["tags"] == ["a"]
+    assert fm["size_categories"]
+
+
+def test_card_viewer_opt_in_possible(tmp_path):
+    db = make_db(tmp_path / "x.duckdb", 1)
+    card = render_card(CardSpec(**SPEC, viewer=True), db, revision="abc123")
+    assert "viewer" not in _front_matter(card)  # HF default (enabled)
+
+
+def test_published_card_always_carries_viewer_false(tmp_path, fake_api):
+    """A future publish cannot resurrect the misleading one-row JSON viewer."""
+    db = make_db(tmp_path / "x.duckdb", 1)
+    release(db, tmp_path)
+    card = fake_api.commits[1][1]["README.md"].decode()
+    assert _front_matter(card)["viewer"] is False
+
+
+# ---------------------------------------------------------------------------
+# substantive table counting (technical _metadata/_columns rows excluded)
+
+
+def make_db_with_technical_rows(path: Path) -> Path:
+    db = make_db(path, 1)
+    con = duckdb.connect(str(db))
+    con.execute("INSERT INTO _metadata VALUES ('_metadata', 'technical', 3, 4)")
+    con.execute("INSERT INTO _metadata VALUES ('_columns', 'technical', 99, 7)")
+    con.execute("CHECKPOINT")
+    con.close()
+    return db
+
+
+def test_manifest_schema_counts_substantive_tables_only(tmp_path):
+    db = make_db_with_technical_rows(tmp_path / "x.duckdb")
+    m = build_release_manifest(db, CardSpec(**SPEC))
+    assert m["schema"]["tables"] == 1
+    assert m["schema"]["total_rows"] == 2
+    assert m["schema"]["table_rows"] == {"t": 2}
+    assert m["schema"]["technical_tables_excluded"] == ["_columns", "_metadata"]
+
+
+def test_card_table_and_total_exclude_technical_relations(tmp_path):
+    db = make_db_with_technical_rows(tmp_path / "x.duckdb")
+    card = render_card(CardSpec(**SPEC), db, revision="abc123")
+    assert "**2 rows across 1 tables.**" in card
+    assert "| `_metadata` |" not in card
+    assert "| `_columns` |" not in card
+    assert "| `t` |" in card
