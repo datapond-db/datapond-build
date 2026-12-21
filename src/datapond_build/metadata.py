@@ -17,7 +17,7 @@ the existing repos use (``registry`` = eoir/ice/fec/clinicaltrials/cms,
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +52,10 @@ def ensure_metadata(con: duckdb.DuckDBPyConnection, *, descriptions: Mapping[str
 
     With ``replace=True`` the table is rebuilt from scratch; otherwise an existing
     table is kept and only missing rows/columns are added (idempotent).
+
+    ``built_at`` is recorded as a UTC instant (naive UTC in the TIMESTAMP
+    column), not local wall-clock time: a build finishing after UTC midnight
+    must not read as a different calendar day depending on where it ran.
     """
     tables = list(tables) if tables is not None else user_tables(con)
     descriptions = dict(descriptions or {})
@@ -69,7 +73,7 @@ def ensure_metadata(con: duckdb.DuckDBPyConnection, *, descriptions: Mapping[str
                      ("source_url", "VARCHAR"), ("license", "VARCHAR"), ("built_at", "TIMESTAMP")):
         if col not in have:
             con.execute(f"ALTER TABLE _metadata ADD COLUMN {col} {typ}")
-    now = datetime.now()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)  # UTC instant, stored naive
     present = {r[0] for r in con.execute("SELECT table_name FROM _metadata").fetchall()}
     for t in tables:
         rc = con.execute(f"SELECT COUNT(*) FROM {_q(t)}").fetchone()[0]
