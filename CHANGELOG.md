@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.7 (2026-12-22)
+
+- **Counts come from the physical inventory (manifest_version 2).** The
+  release manifest's `schema` block and the card's table list are now derived
+  from the actual physical relations of the file
+  (`information_schema.tables`, `table_type = 'BASE TABLE'`, `main` schema):
+  underscore-prefixed technical relations excluded, an ordinary `sources`
+  table included, and views listed separately under `schema.views` — never
+  summed into `tables`/`total_rows`. Publication fails closed
+  (`ManifestIntegrityError`, nothing uploaded) when `_metadata` lists a view,
+  misses a base table, or carries a `row_count` that disagrees with the
+  physical count. (The census-cbp/nces-ccd releases of 2026-12-21/22 counted
+  a view and dropped a `sources` table because counts came from `_metadata`.)
+- **Dataset identity fails closed.** The manifest `dataset_id` defaults to the
+  HF repo name minus a trailing `-database` (declare `dataset_id:` in
+  `card.yaml` when the id genuinely differs), and a supplied `--dataset-id`
+  that contradicts the card raises `ManifestIntegrityError`. (The hmda release
+  shipped `dataset_id: hmda-database` under the old raw-repo-name default.)
+- **Pre-promotion reader check.** `publish_release` now opens the ACTUAL
+  output file with a fresh Python duckdb process and, when reachable, the R
+  duckdb client (`$DATAPOND_RSCRIPT`, PATH, known locations; `--rscript`),
+  runs a real base-table query in each, cross-checks the answers, and records
+  the results in the manifest under `reader_checks`. This checks the written
+  storage format directly — a package-version constraint at build time does
+  not establish that the released readers can open the bytes actually written
+  (the first cms-dmepos-fees-history release passed every version pin and was
+  unreadable by R duckdb 1.5.x until re-serialized as `8ac0767a`). Any reader
+  failure raises `ReaderCompatibilityError` before anything is uploaded.
+
 ## 0.1.6 (2026-12-21)
 
 - **Construction vs publication provenance.** The release manifest now keeps

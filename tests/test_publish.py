@@ -248,14 +248,16 @@ def test_successful_release_returns_pinned_urls_and_manifest(tmp_path, fake_api)
 
     # local manifest copy records exact hashes and the verified revision
     manifest = json.loads((tmp_path / "release-manifest.json").read_text())
-    assert manifest["manifest_version"] == 1
-    assert manifest["dataset_id"] == "x-database"
+    assert manifest["manifest_version"] == 2
+    assert manifest["dataset_id"] == "x"  # repo name minus the -database suffix
     assert manifest["hf_repo"] == "Nason/x-database"
     by_name = {f["name"]: f for f in manifest["files"]}
     assert by_name["x.duckdb"]["sha256"] == sha256_file(db)
     assert by_name["x.duckdb"]["bytes"] == db.stat().st_size
     assert by_name["DICTIONARY.md"]["sha256"] == sha256_file(tmp_path / "DICTIONARY.md")
-    assert manifest["schema"] == {"tables": 1, "total_rows": 2, "table_rows": {"t": 2}}
+    assert manifest["schema"] == {"tables": 1, "total_rows": 2, "table_rows": {"t": 2},
+                                  "views": [], "technical_tables_excluded": ["_metadata"]}
+    assert manifest["reader_checks"]["python"]["base_tables"] == 1
     assert manifest["coverage"] == {"data_date_range": "2020..2026"}
     assert manifest["sources"]["source_url"] == "https://example.gov/x.zip"
     assert manifest["rights"]["license"] == "other"
@@ -301,8 +303,8 @@ def test_render_card_pins_revision(tmp_path):
 
 def test_build_release_manifest_without_dictionary(tmp_path):
     db = make_db(tmp_path / "x.duckdb", 3)
-    m = build_release_manifest(db, CardSpec(**SPEC), dataset_id="custom-id")
-    assert m["dataset_id"] == "custom-id"
+    m = build_release_manifest(db, CardSpec(**SPEC), dataset_id="x")
+    assert m["dataset_id"] == "x"
     assert m["dictionary_file"] is None
     assert [f["name"] for f in m["files"]] == ["x.duckdb"]
 
@@ -423,7 +425,10 @@ def test_manifest_schema_counts_substantive_tables_only(tmp_path):
     assert m["schema"]["tables"] == 1
     assert m["schema"]["total_rows"] == 2
     assert m["schema"]["table_rows"] == {"t": 2}
-    assert m["schema"]["technical_tables_excluded"] == ["_columns", "_metadata"]
+    assert m["schema"]["views"] == []
+    # physical underscore-prefixed relations (the _columns _metadata row has
+    # no physical table behind it in this fixture)
+    assert m["schema"]["technical_tables_excluded"] == ["_metadata"]
 
 
 def test_card_table_and_total_exclude_technical_relations(tmp_path):

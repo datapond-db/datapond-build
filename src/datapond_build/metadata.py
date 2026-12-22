@@ -37,6 +37,42 @@ def user_tables(con: duckdb.DuckDBPyConnection) -> list[str]:
     ]
 
 
+def physical_inventory(con: duckdb.DuckDBPyConnection) -> dict:
+    """The actual physical relations of the ``main`` schema, counted directly.
+
+    This is the counting rule the registry and the release manifest share:
+    ``tables``/``rows`` cover physical BASE TABLES in ``main``
+    (``information_schema.tables`` with ``table_type = 'BASE TABLE'``),
+    excluding ``_``-prefixed technical relations and INCLUDING an ordinary
+    ``sources`` table. Views are inventoried separately and never summed.
+
+    Returns::
+
+        {
+          "base_tables": {name: row_count},   # physical COUNT(*) per table
+          "views": [name, ...],               # non-technical views, sorted
+          "technical": [name, ...],           # _-prefixed relations, sorted
+        }
+    """
+    rels = con.execute(
+        "SELECT table_name, table_type FROM information_schema.tables "
+        "WHERE table_schema = 'main' ORDER BY table_name"
+    ).fetchall()
+    base_tables: dict[str, int] = {}
+    views: list[str] = []
+    technical: list[str] = []
+    for name, ttype in rels:
+        if name.startswith("_"):
+            technical.append(name)
+        elif ttype == "BASE TABLE":
+            base_tables[name] = con.execute(f"SELECT COUNT(*) FROM {_q(name)}").fetchone()[0]
+        elif ttype == "VIEW":
+            views.append(name)
+        else:  # LOCAL TEMPORARY etc. cannot appear in a read-only file; fail loudly
+            raise ValueError(f"unexpected relation type {ttype!r} for {name!r} in main schema")
+    return {"base_tables": base_tables, "views": sorted(views), "technical": sorted(technical)}
+
+
 def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> list[str]:
     return [r[0] for r in con.execute(f"DESCRIBE {_q(table)}").fetchall()]
 

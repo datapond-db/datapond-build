@@ -51,6 +51,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -61,14 +62,30 @@ import duckdb
 import yaml
 from huggingface_hub import CommitOperationAdd, HfApi, create_repo
 
-from datapond_build.metadata import table_columns
+from datapond_build.metadata import physical_inventory, table_columns
 
 MANIFEST_NAME = "release-manifest.json"
-MANIFEST_VERSION = 1
+# 2 (0.1.7): schema counts come from the physical base-table inventory, with
+# views in a separate ``schema.views`` list, never summed into tables/rows.
+MANIFEST_VERSION = 2
 
 
 class PublicationVerificationError(RuntimeError):
     """The published revision does not match the local artifacts exactly."""
+
+
+class ManifestIntegrityError(RuntimeError):
+    """The database, its _metadata, or the supplied identity disagree.
+
+    Raised (fail closed, before anything is uploaded) when a supplied
+    dataset_id mismatches the card-derived id, when ``_metadata`` lists a view
+    or misses a base table, or when ``_metadata`` row counts disagree with the
+    physical inventory.
+    """
+
+
+class ReaderCompatibilityError(RuntimeError):
+    """A released reader could not open the actual file and run a real query."""
 
 
 @dataclass
@@ -94,6 +111,32 @@ class CardSpec:
     # setting lives in the generated front matter, not in a one-time sweep, so
     # republishing can never resurrect the viewer.
     viewer: bool = False
+    # The registry dataset id. Default: the HF repo name with any trailing
+    # "-database" stripped (Nason/hmda-database -> "hmda"). Declare it here
+    # when the id genuinely differs from that convention; a dataset_id
+    # supplied at publish time that contradicts the card is a hard error.
+    dataset_id: str | None = None
+
+
+def resolve_dataset_id(spec: CardSpec, supplied: str | None = None) -> str:
+    """The release's registry id, failing closed on any contradiction.
+
+    The card (``spec.dataset_id``, else the repo name minus a trailing
+    ``-database``) is authoritative. A ``supplied`` id that differs raises
+    :class:`ManifestIntegrityError` before anything is published: the hmda
+    release of 2026-12-22 shipped a manifest with dataset_id
+    ``hmda-database`` because the old default was the raw repo name.
+    """
+    repo_name = spec.repo.split("/")[-1]
+    expected = spec.dataset_id or (
+        repo_name[: -len("-database")] if repo_name.endswith("-database") else repo_name
+    )
+    if supplied is not None and supplied != expected:
+        raise ManifestIntegrityError(
+            f"supplied dataset_id {supplied!r} does not match the card id {expected!r} "
+            f"(repo {spec.repo}); fix card.yaml (dataset_id:) or the --dataset-id argument"
+        )
+    return expected
 
 
 def _license_extra(spec: CardSpec) -> str:
@@ -158,26 +201,40 @@ def render_card(spec: CardSpec, db_path: Path | str, *, changelog_path: Path | s
     previews and must not be published.
     """
     con = duckdb.connect(str(db_path), read_only=True)
+    # The card's table list and totals come from the PHYSICAL inventory: base
+    # tables in main (underscore-prefixed technical relations excluded, an
+    # ordinary `sources` table included), with row counts measured directly.
+    # Views are named separately below the table and never summed. _metadata
+    # supplies only the descriptive columns.
+    inv = physical_inventory(con)
+    base = inv["base_tables"]
     have = table_columns(con, "_metadata")
     cols = [c for c in spec.table_columns if c in have]
-    # Substantive tables only: _metadata/_columns-style technical relations
-    # (any _-prefixed _metadata row) stay out of the card table and totals.
-    substantive = r"table_name NOT LIKE '\_%' ESCAPE '\'"
-    rows = con.execute(
-        f"SELECT table_name, {', '.join(cols)} FROM _metadata WHERE {substantive} "
-        "ORDER BY row_count DESC NULLS LAST"
-    ).fetchall()
-    total = con.execute(f"SELECT SUM(row_count) FROM _metadata WHERE {substantive}").fetchone()[0] or 0
+    meta: dict[str, tuple] = {}
+    if cols:
+        meta = {r[0]: r[1:] for r in con.execute(
+            f"SELECT table_name, {', '.join(cols)} FROM _metadata").fetchall()}
     con.close()
+    total = sum(base.values())
+    names = sorted(base, key=lambda t: (-base[t], t))
+    rows = []
+    for name in names:
+        described = dict(zip(cols, meta.get(name, (None,) * len(cols))))
+        described["row_count"] = base[name]  # physical count, not _metadata's
+        rows.append((name, tuple(described.get(c) for c in cols)))
 
     header = "| Table | " + " | ".join(c.replace("_", " ").title() for c in cols) + " |"
     sep = "|" + "---|" * (len(cols) + 1)
     body = []
-    for r in rows:
+    for name, values in rows:
         cells = []
-        for c, v in zip(cols, r[1:]):
+        for c, v in zip(cols, values):
             cells.append(f"{v:,}" if isinstance(v, int) and c != "column_count" else ("" if v is None else str(v)))
-        body.append(f"| `{r[0]}` | " + " | ".join(cells) + " |")
+        body.append(f"| `{name}` | " + " | ".join(cells) + " |")
+    if inv["views"]:
+        body.append("")
+        body.append("Views (not counted in the totals above): "
+                    + ", ".join(f"`{v}`" for v in inv["views"]) + ".")
     ref = revision or "main"
     base = f"https://huggingface.co/datasets/{spec.repo}/resolve/{ref}"
     attach_url = f"{base}/{spec.file}"
@@ -290,22 +347,53 @@ def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: s
     ``None`` (never "now") — while the ``publication`` block records this
     publishing process (command, git commit, environment, ``published_at``).
 
-    ``schema`` counts substantive tables only: ``_metadata``/``_columns``-style
-    technical relations (any ``_``-prefixed ``_metadata`` row) are excluded
-    from ``tables``, ``total_rows`` and ``table_rows`` and listed under
-    ``technical_tables_excluded`` when present.
+    ``schema`` (manifest_version 2) is derived from the PHYSICAL inventory of
+    the file, not from ``_metadata``: ``tables``/``total_rows``/``table_rows``
+    cover base tables in ``main`` (``information_schema``
+    ``table_type = 'BASE TABLE'``), excluding ``_``-prefixed technical
+    relations and including an ordinary ``sources`` table; views go in the
+    separate ``schema.views`` list and are never summed. Underscore-prefixed
+    relations are listed under ``technical_tables_excluded`` when present.
+
+    Fails closed with :class:`ManifestIntegrityError` (nothing is written or
+    uploaded) when ``_metadata`` conflicts with the physical inventory: a
+    ``_metadata`` row that is actually a view, a base table missing from
+    ``_metadata``, or a ``row_count`` that disagrees with the physical count.
     """
     db_path = Path(db_path)
     con = duckdb.connect(str(db_path), read_only=True)
-    substantive = r"table_name NOT LIKE '\_%' ESCAPE '\'"
-    n_tables, total_rows = con.execute(
-        f"SELECT COUNT(*), SUM(row_count) FROM _metadata WHERE {substantive}").fetchone()
-    table_rows = dict(con.execute(
-        f"SELECT table_name, row_count FROM _metadata WHERE {substantive} ORDER BY table_name").fetchall())
-    technical = [r[0] for r in con.execute(
-        r"SELECT table_name FROM _metadata WHERE table_name LIKE '\_%' ESCAPE '\' "
-        "ORDER BY table_name").fetchall()]
+    inv = physical_inventory(con)
+    base = inv["base_tables"]
+    meta_counts: dict[str, int] | None = None
+    if con.execute("SELECT COUNT(*) FROM information_schema.tables "
+                   "WHERE table_schema = 'main' AND table_name = '_metadata'").fetchone()[0]:
+        meta_counts = dict(con.execute(
+            r"SELECT table_name, row_count FROM _metadata "
+            r"WHERE table_name NOT LIKE '\_%' ESCAPE '\'").fetchall())
     con.close()
+
+    problems: list[str] = []
+    if meta_counts is not None:
+        views = set(inv["views"])
+        for name in sorted(meta_counts):
+            if name in views:
+                problems.append(f"_metadata counts {name!r}, which is a VIEW, not a base table")
+            elif name not in base:
+                problems.append(f"_metadata counts {name!r}, which is not a physical relation in main")
+            elif meta_counts[name] != base[name]:
+                problems.append(f"_metadata row_count for {name!r} is {meta_counts[name]:,} "
+                                f"but the physical table holds {base[name]:,} rows")
+        for name in sorted(set(base) - set(meta_counts)):
+            problems.append(f"base table {name!r} is missing from _metadata")
+    if problems:
+        raise ManifestIntegrityError(
+            f"{db_path.name}: _metadata disagrees with the physical inventory "
+            f"(fix the build, do not publish): " + "; ".join(problems))
+
+    n_tables = len(base)
+    total_rows = sum(base.values())
+    table_rows = {name: base[name] for name in sorted(base)}
+    technical = inv["technical"]
 
     files = [{"name": spec.file, "role": "database",
               "sha256": sha256_file(db_path), "bytes": db_path.stat().st_size}]
@@ -321,12 +409,13 @@ def build_release_manifest(db_path: Path | str, spec: CardSpec, *, dataset_id: s
     construction = {k: None for k in BUILD_PROVENANCE_FIELDS}
     if build:
         construction.update(build)
-    schema = {"tables": n_tables, "total_rows": total_rows, "table_rows": table_rows}
+    schema = {"tables": n_tables, "total_rows": total_rows, "table_rows": table_rows,
+              "views": inv["views"]}
     if technical:
         schema["technical_tables_excluded"] = technical
     return {
         "manifest_version": MANIFEST_VERSION,
-        "dataset_id": dataset_id or spec.repo.split("/")[-1],
+        "dataset_id": resolve_dataset_id(spec, dataset_id),
         "hf_repo": spec.repo,
         "attach_file": spec.file,
         "dictionary_file": dictionary_file,
@@ -401,6 +490,112 @@ def verify_revision(api: HfApi, repo: str, revision: str,
 
 
 # ---------------------------------------------------------------------------
+# pre-promotion reader compatibility (storage format checked directly)
+
+# The owner's build machine keeps the released R client's duckdb here; any
+# PATH Rscript or $DATAPOND_RSCRIPT takes precedence.
+KNOWN_RSCRIPTS = ("/home/inason/miniconda3/envs/datapond-r/bin/Rscript",)
+
+_PY_READER = """\
+import json, sys
+import duckdb
+con = duckdb.connect(sys.argv[1], read_only=True)
+tables = [r[0] for r in con.execute(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema='main' "
+    "AND table_type='BASE TABLE' AND table_name NOT LIKE '!_%' ESCAPE '!' "
+    "ORDER BY table_name").fetchall()]
+first_rows = con.execute(f'SELECT COUNT(*) FROM "{tables[0]}"').fetchone()[0] if tables else None
+con.close()
+print(json.dumps({"duckdb": duckdb.__version__, "base_tables": len(tables),
+                  "first_table": tables[0] if tables else None, "first_table_rows": first_rows}))
+"""
+
+_R_READER = """\
+args <- commandArgs(trailingOnly = TRUE)
+suppressMessages(library(duckdb))
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = args[[1]], read_only = TRUE)
+tabs <- DBI::dbGetQuery(con, paste0(
+  "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ",
+  "AND table_type='BASE TABLE' AND table_name NOT LIKE '!_%' ESCAPE '!' ",
+  "ORDER BY table_name"))$table_name
+n <- if (length(tabs)) DBI::dbGetQuery(con, sprintf('SELECT COUNT(*) AS n FROM "%s"', tabs[[1]]))$n else NA
+DBI::dbDisconnect(con, shutdown = TRUE)
+nstr <- if (length(tabs)) format(n, scientific = FALSE) else "null"
+cat(sprintf('{"duckdb": "%s", "base_tables": %d, "first_table": "%s", "first_table_rows": %s}\\n',
+            as.character(utils::packageVersion("duckdb")), length(tabs),
+            if (length(tabs)) tabs[[1]] else "", nstr))
+"""
+
+
+def find_rscript() -> str | None:
+    """An Rscript with the duckdb package, if one is reachable."""
+    cand = os.environ.get("DATAPOND_RSCRIPT")
+    if cand:
+        return cand if Path(cand).exists() else None
+    which = shutil.which("Rscript")
+    if which:
+        return which
+    for known in KNOWN_RSCRIPTS:
+        if Path(known).exists():
+            return known
+    return None
+
+
+def check_readers(db_path: Path | str, *, rscript: str | None = None,
+                  timeout: int = 600) -> dict:
+    """Open the ACTUAL output file with the released readers and run a real query.
+
+    This checks the written file's storage format directly: a fresh Python
+    interpreter imports duckdb, attaches ``db_path`` read-only, enumerates the
+    base tables and counts the rows of the first one; the R duckdb client
+    (``rscript``, default :func:`find_rscript`) does the same when available.
+    A package-version constraint at build time does not establish that the
+    released readers can open the bytes actually written (the first
+    cms-dmepos-fees-history release, written as duckdb-2.x storage, passed
+    every version pin and was unreadable by R duckdb 1.5.x).
+
+    Returns ``{"python": {...}, "r": {...}}`` where each block records the
+    reader's duckdb version and query results, or for R
+    ``{"skipped": reason}`` when no R reader is reachable. Raises
+    :class:`ReaderCompatibilityError` when either reader fails to open the
+    file or run its query — the caller must not promote the release.
+    """
+
+    def run(argv: list[str], label: str) -> dict:
+        try:
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ReaderCompatibilityError(f"{label} reader check could not run: {e}") from e
+        if out.returncode != 0:
+            raise ReaderCompatibilityError(
+                f"{label} reader failed to open {db_path} and run a real query "
+                f"(exit {out.returncode}): {out.stderr.strip()[:500]}")
+        try:
+            return json.loads(out.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError) as e:
+            raise ReaderCompatibilityError(
+                f"{label} reader produced no parseable result: {out.stdout[:200]!r}") from e
+
+    db_path = Path(db_path)
+    result: dict = {"python": run([sys.executable, "-c", _PY_READER, str(db_path)], "python duckdb")}
+    rscript = rscript or find_rscript()
+    if rscript:
+        result["r"] = {"rscript": rscript,
+                       **run([rscript, "--vanilla", "-e", _R_READER, str(db_path)], "R duckdb")}
+    else:
+        result["r"] = {"skipped": "no Rscript with duckdb reachable "
+                                  "(PATH, $DATAPOND_RSCRIPT, known locations)"}
+    py, r = result["python"], result["r"]
+    if "skipped" not in r and (py["base_tables"] != r["base_tables"]
+                               or py["first_table_rows"] != r["first_table_rows"]):
+        raise ReaderCompatibilityError(
+            f"python and R readers disagree on {db_path.name}: "
+            f"python {py['base_tables']} tables / first {py['first_table_rows']} rows, "
+            f"R {r['base_tables']} / {r['first_table_rows']}")
+    return result
+
+
+# ---------------------------------------------------------------------------
 # release publication
 
 
@@ -423,8 +618,16 @@ def publish_release(db_path: Path | str, spec: CardSpec, *, token: str | None = 
                     dictionary_path: Path | str | None = None, dataset_id: str | None = None,
                     sources: dict | None = None, coverage: dict | None = None,
                     build: dict | None = None, changelog_path: Path | str | None = None,
-                    manifest_out: Path | str | None = None) -> ReleaseResult:
+                    manifest_out: Path | str | None = None,
+                    rscript: str | None = None) -> ReleaseResult:
     """Publish a coherent, exactly-verified release of ``db_path`` to ``spec.repo``.
+
+    Before anything is uploaded, two fail-closed gates run: the manifest is
+    built from the physical inventory (:class:`ManifestIntegrityError` on any
+    id or count conflict), and :func:`check_readers` opens the actual file
+    with the released Python and (when reachable) R duckdb readers and runs a
+    real query (:class:`ReaderCompatibilityError` on failure); the results are
+    recorded in the manifest under ``reader_checks``.
 
     Commit 1: database + dictionary + release manifest (one HF commit, so the
     data and its manifest cannot diverge). Commit 2: README pinned to commit
@@ -449,6 +652,11 @@ def publish_release(db_path: Path | str, spec: CardSpec, *, token: str | None = 
     manifest = build_release_manifest(db_path, spec, dataset_id=dataset_id,
                                       dictionary_path=dictionary_path, sources=sources,
                                       coverage=coverage, build=build)
+    manifest["reader_checks"] = check_readers(db_path, rscript=rscript)
+    py = manifest["reader_checks"]["python"]
+    r = manifest["reader_checks"]["r"]
+    print(f"Reader checks: python duckdb {py['duckdb']} OK; "
+          + (f"R duckdb {r['duckdb']} OK" if "skipped" not in r else f"R skipped ({r['skipped']})"))
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True, default=str) + "\n").encode("utf-8")
 
     ops = [CommitOperationAdd(path_in_repo=spec.file, path_or_fileobj=str(db_path))]
@@ -622,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data-date-range", help="coverage, e.g. 1990-01..2026-09")
     ap.add_argument("--manifest-out", type=Path,
                     help="where to write the verified local manifest copy")
+    ap.add_argument("--rscript", help="Rscript with the duckdb package for the pre-promotion "
+                                      "reader check (default: $DATAPOND_RSCRIPT, PATH, known locations)")
     ap.add_argument("--token")
     ap.add_argument("--card-only", action="store_true",
                     help="update only the card, pinned to the repo's current revision")
@@ -649,7 +859,14 @@ def main(argv: list[str] | None = None) -> int:
         coverage = {"data_date_range": a.data_date_range} if a.data_date_range else None
         publish_release(a.db, spec, token=a.token, dictionary_path=a.dictionary,
                         dataset_id=a.dataset_id, sources=sources, coverage=coverage,
-                        build=build, changelog_path=a.changelog, manifest_out=a.manifest_out)
+                        build=build, changelog_path=a.changelog, manifest_out=a.manifest_out,
+                        rscript=a.rscript)
+    except ManifestIntegrityError as e:
+        print(f"MANIFEST INTEGRITY FAILED: {e}")
+        return 2
+    except ReaderCompatibilityError as e:
+        print(f"READER CHECK FAILED: {e}")
+        return 2
     except PublicationVerificationError as e:
         print(f"VERIFICATION FAILED: {e}")
         return 2
