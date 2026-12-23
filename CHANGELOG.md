@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.8 (2026-12-23)
+
+- **Registry-id equality is enforced fail-closed everywhere.** A repo-style
+  id with a trailing `-database` is rejected wherever it was declared — the
+  card's `dataset_id:`, `--dataset-id`, or the default — so a wrong card can
+  no longer reproduce the hmda class of defect (the 2026-12-23 independent
+  audit found the same defect in the Medicare geography and enrollment
+  manifests: `cms-medicare-geography-database`,
+  `cms-medicare-enrollment-database`). New
+  `validate_manifest_dataset_id(manifest, registry_id)` is the admission and
+  repin gate: the release manifest's `dataset_id` must EXACTLY equal the
+  proposed registry key (repo-style forms rejected on both sides before the
+  comparison, so two matching wrong ids never pass), raising
+  `ManifestIntegrityError` otherwise. Negative fixtures cover both Medicare
+  ids and the hmda case.
+
 ## 0.1.7 (2026-12-22)
 
 - **Counts come from the physical inventory (manifest_version 2).** The

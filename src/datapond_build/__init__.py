@@ -7,7 +7,7 @@
 - checks:   collect PASS/FAIL checks and turn them into an exit code
 """
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 from datapond_build.checks import Checker
 from datapond_build.metadata import (
@@ -17,9 +17,13 @@ from datapond_build.metadata import (
     physical_inventory,
     user_tables,
 )
-from datapond_build.publish import check_readers, detect_build_provenance
+from datapond_build.publish import (
+    check_readers,
+    detect_build_provenance,
+    validate_manifest_dataset_id,
+)
 from datapond_build.session import connect
 
 __all__ = ["Checker", "build_columns_table", "check_readers", "connect",
            "detect_build_provenance", "ensure_metadata", "export_dictionary",
-           "physical_inventory", "user_tables"]
+           "physical_inventory", "user_tables", "validate_manifest_dataset_id"]

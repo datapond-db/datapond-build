@@ -17,7 +17,9 @@ from datapond_build.publish import (
     git_blob_sha1,
     publish_release,
     render_card,
+    resolve_dataset_id,
     sha256_file,
+    validate_manifest_dataset_id,
     verify_revision,
 )
 
@@ -438,3 +440,68 @@ def test_card_table_and_total_exclude_technical_relations(tmp_path):
     assert "| `_metadata` |" not in card
     assert "| `_columns` |" not in card
     assert "| `t` |" in card
+
+
+# ---------------------------------------------------------------------------
+# dataset-id equality gate (0.1.8): registry ids never carry "-database"
+
+
+def test_card_declared_repo_style_id_is_rejected():
+    # The 2026-12-23 audit fixtures: the Medicare manifests shipped the
+    # repo-style ids. A card declaring one must fail closed before upload.
+    for repo, bad in [("Nason/cms-medicare-geography-database", "cms-medicare-geography-database"),
+                      ("Nason/cms-medicare-enrollment-database", "cms-medicare-enrollment-database"),
+                      ("Nason/hmda-database", "hmda-database")]:
+        spec = CardSpec(**{**SPEC, "repo": repo, "dataset_id": bad})
+        with pytest.raises(pub.ManifestIntegrityError, match="repo-style"):
+            resolve_dataset_id(spec)
+
+
+def test_supplied_repo_style_id_is_rejected_even_when_it_matches_the_card():
+    # Two matching wrong ids must never pass: reject before the equality check.
+    spec = CardSpec(**{**SPEC, "repo": "Nason/hmda-database"})
+    with pytest.raises(pub.ManifestIntegrityError, match="repo-style"):
+        resolve_dataset_id(spec, supplied="hmda-database")
+
+
+def test_supplied_id_must_exactly_equal_card_id():
+    spec = CardSpec(**{**SPEC, "repo": "Nason/cms-medicare-geography-database"})
+    with pytest.raises(pub.ManifestIntegrityError, match="does not match"):
+        resolve_dataset_id(spec, supplied="cms-medicare-geo")
+    assert resolve_dataset_id(spec, supplied="cms-medicare-geography") == "cms-medicare-geography"
+
+
+def test_build_release_manifest_fails_closed_on_repo_style_id(tmp_path):
+    db = make_db(tmp_path / "x.duckdb", 1)
+    spec = CardSpec(**{**SPEC, "dataset_id": "x-database"})
+    with pytest.raises(pub.ManifestIntegrityError, match="repo-style"):
+        build_release_manifest(db, spec)
+
+
+def test_validate_manifest_dataset_id_negative_fixtures():
+    # The exact defective manifests found in the field: admission and repin
+    # must reject them whatever registry key is proposed.
+    for bad, good in [("cms-medicare-geography-database", "cms-medicare-geography"),
+                      ("cms-medicare-enrollment-database", "cms-medicare-enrollment"),
+                      ("hmda-database", "hmda")]:
+        with pytest.raises(pub.ManifestIntegrityError, match="repo-style"):
+            validate_manifest_dataset_id({"dataset_id": bad}, good)
+        # matching wrong ids on both sides are still rejected
+        with pytest.raises(pub.ManifestIntegrityError, match="repo-style"):
+            validate_manifest_dataset_id({"dataset_id": bad}, bad)
+        assert validate_manifest_dataset_id({"dataset_id": good}, good) == good
+
+
+def test_validate_manifest_dataset_id_requires_exact_equality():
+    with pytest.raises(pub.ManifestIntegrityError, match="exactly equal"):
+        validate_manifest_dataset_id({"dataset_id": "cms-medicare-geography"},
+                                     "cms-medicare-enrollment")
+    with pytest.raises(pub.ManifestIntegrityError, match="exactly equal"):
+        validate_manifest_dataset_id({"dataset_id": "Cms-Medicare-Geography"},
+                                     "cms-medicare-geography")
+
+
+def test_validate_manifest_dataset_id_requires_a_dataset_id():
+    for manifest in ({}, {"dataset_id": None}, {"dataset_id": ""}):
+        with pytest.raises(pub.ManifestIntegrityError, match="no dataset_id"):
+            validate_manifest_dataset_id(manifest, "hmda")

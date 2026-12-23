@@ -114,8 +114,27 @@ class CardSpec:
     # The registry dataset id. Default: the HF repo name with any trailing
     # "-database" stripped (Nason/hmda-database -> "hmda"). Declare it here
     # when the id genuinely differs from that convention; a dataset_id
-    # supplied at publish time that contradicts the card is a hard error.
+    # supplied at publish time that contradicts the card is a hard error, and
+    # a repo-style id ending in "-database" is never a registry id.
     dataset_id: str | None = None
+
+
+def _reject_repo_style_id(candidate: str, context: str) -> None:
+    """Fail closed on a repo-style ``*-database`` id wherever it came from.
+
+    Registry ids never carry the HF repo suffix. The hmda release of
+    2026-12-22 shipped ``dataset_id: hmda-database`` under the old
+    raw-repo-name default, and the 2026-12-23 audit found the same class of
+    defect in the Medicare geography and enrollment manifests
+    (``cms-medicare-geography-database``, ``cms-medicare-enrollment-database``)
+    — so the suffix is rejected even when the card declares it explicitly.
+    """
+    if candidate.endswith("-database"):
+        raise ManifestIntegrityError(
+            f"{context}: dataset_id {candidate!r} is a repo-style name "
+            f"(trailing '-database'), never a registry id; use "
+            f"{candidate[: -len('-database')]!r}"
+        )
 
 
 def resolve_dataset_id(spec: CardSpec, supplied: str | None = None) -> str:
@@ -126,17 +145,52 @@ def resolve_dataset_id(spec: CardSpec, supplied: str | None = None) -> str:
     :class:`ManifestIntegrityError` before anything is published: the hmda
     release of 2026-12-22 shipped a manifest with dataset_id
     ``hmda-database`` because the old default was the raw repo name.
+
+    A repo-style ``*-database`` id is rejected wherever it was declared —
+    card, ``--dataset-id`` or default — so a wrong card can no longer
+    reproduce the hmda/Medicare class of defect. On initial admission and on
+    every repin the manifest's ``dataset_id`` must equal the proposed
+    registry key exactly; see :func:`validate_manifest_dataset_id`.
     """
     repo_name = spec.repo.split("/")[-1]
     expected = spec.dataset_id or (
         repo_name[: -len("-database")] if repo_name.endswith("-database") else repo_name
     )
-    if supplied is not None and supplied != expected:
-        raise ManifestIntegrityError(
-            f"supplied dataset_id {supplied!r} does not match the card id {expected!r} "
-            f"(repo {spec.repo}); fix card.yaml (dataset_id:) or the --dataset-id argument"
-        )
+    _reject_repo_style_id(expected, f"repo {spec.repo}, card.yaml")
+    if supplied is not None:
+        _reject_repo_style_id(supplied, f"repo {spec.repo}, --dataset-id")
+        if supplied != expected:
+            raise ManifestIntegrityError(
+                f"supplied dataset_id {supplied!r} does not match the card id {expected!r} "
+                f"(repo {spec.repo}); fix card.yaml (dataset_id:) or the --dataset-id argument"
+            )
     return expected
+
+
+def validate_manifest_dataset_id(manifest: dict, registry_id: str) -> str:
+    """Require exact equality between a release manifest and a registry key.
+
+    The fail-closed admission/repin gate: given a (local or fetched)
+    ``release-manifest.json`` dict and the registry id being proposed for
+    initial admission or a repin, raise :class:`ManifestIntegrityError`
+    unless ``manifest["dataset_id"]`` equals ``registry_id`` exactly.
+    Repo-style ``*-database`` forms are rejected on either side before the
+    comparison, so two matching wrong ids never pass. Returns the validated
+    id.
+    """
+    _reject_repo_style_id(registry_id, "proposed registry id")
+    found = manifest.get("dataset_id")
+    if not isinstance(found, str) or not found:
+        raise ManifestIntegrityError(
+            f"release manifest has no dataset_id (got {found!r}); refuse admission/repin"
+        )
+    _reject_repo_style_id(found, "release manifest")
+    if found != registry_id:
+        raise ManifestIntegrityError(
+            f"release manifest dataset_id {found!r} does not exactly equal the proposed "
+            f"registry id {registry_id!r}; refuse admission/repin and correct the manifest"
+        )
+    return found
 
 
 def _license_extra(spec: CardSpec) -> str:
